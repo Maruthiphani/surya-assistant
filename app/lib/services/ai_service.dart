@@ -57,10 +57,18 @@ class ParseResult {
 }
 
 class AiServiceException implements Exception {
-  const AiServiceException(this.message);
+  const AiServiceException(this.message, {this.statusCode});
   final String message;
+  final int? statusCode;
   @override
   String toString() => message;
+}
+
+/// Result of creating a family server-side (CLAUDE.md §10, Phase 7a).
+class FamilyCreateResult {
+  const FamilyCreateResult({required this.familyId, required this.inviteCode});
+  final String familyId;
+  final String inviteCode;
 }
 
 /// Calls the Surya backend (/v1/parse, /v1/nearby, /v1/confirm).
@@ -79,6 +87,21 @@ abstract class AiService {
   });
 
   Future<String> confirm(String task, String locationName, String assistantName);
+
+  /// Create a new family owned by the caller (server-authoritative).
+  Future<FamilyCreateResult> familyCreate({
+    required String name,
+    required String displayName,
+  });
+
+  /// Join a family by its 6-char invite code. Returns the familyId.
+  Future<String> familyJoin({
+    required String code,
+    required String displayName,
+  });
+
+  /// Owner-only: rotate the family's invite code. Returns the new code.
+  Future<String> familyRotateCode({required String familyId});
 }
 
 class HttpAiService implements AiService {
@@ -104,7 +127,18 @@ class HttpAiService implements AiService {
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         return jsonDecode(text) as Map<String, dynamic>;
       }
-      throw AiServiceException('Request failed (${resp.statusCode}).');
+      // Surface the server's human-readable `detail` (e.g. "Already in a
+      // family.") so UI snackbars can show it instead of a generic failure.
+      String detail = 'Request failed (${resp.statusCode}).';
+      try {
+        final parsed = jsonDecode(text);
+        if (parsed is Map && parsed['detail'] is String) {
+          detail = parsed['detail'] as String;
+        }
+      } catch (_) {
+        // Non-JSON body — keep the generic message.
+      }
+      throw AiServiceException(detail, statusCode: resp.statusCode);
     } on SocketException {
       throw const AiServiceException('Could not reach the server.');
     } finally {
@@ -151,5 +185,40 @@ class HttpAiService implements AiService {
       'assistant_name': assistantName,
     });
     return (json['message'] as String?) ?? '';
+  }
+
+  @override
+  Future<FamilyCreateResult> familyCreate({
+    required String name,
+    required String displayName,
+  }) async {
+    final json = await _post('/v1/family/create', {
+      'name': name,
+      'display_name': displayName,
+    });
+    return FamilyCreateResult(
+      familyId: (json['family_id'] as String?) ?? '',
+      inviteCode: (json['invite_code'] as String?) ?? '',
+    );
+  }
+
+  @override
+  Future<String> familyJoin({
+    required String code,
+    required String displayName,
+  }) async {
+    final json = await _post('/v1/family/join', {
+      'code': code,
+      'display_name': displayName,
+    });
+    return (json['family_id'] as String?) ?? '';
+  }
+
+  @override
+  Future<String> familyRotateCode({required String familyId}) async {
+    final json = await _post('/v1/family/rotate-code', {
+      'family_id': familyId,
+    });
+    return (json['invite_code'] as String?) ?? '';
   }
 }

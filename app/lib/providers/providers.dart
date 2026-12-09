@@ -49,8 +49,11 @@ final reminderRepositoryProvider = Provider<ReminderRepository>((ref) {
 });
 
 /// Shared family group membership (CLAUDE.md §10, Phase 7a).
+///
+/// Server-authoritative (Option A): create/join/rotate go through the backend
+/// AiService; leave/disband/clearStalePointer stay on the client.
 final familyRepositoryProvider = Provider<FamilyRepository>((ref) {
-  return FirestoreFamilyRepository();
+  return FirestoreFamilyRepository(aiService: ref.watch(aiServiceProvider));
 });
 
 /// Shared/personal inventory items (CLAUDE.md §10, Phase 7b).

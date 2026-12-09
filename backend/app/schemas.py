@@ -81,3 +81,38 @@ class ConfirmRequest(BaseModel):
 
 class ConfirmResponse(BaseModel):
     message: str
+
+
+# --- /v1/family/* (Phase 7a server-authoritative join) --------------------
+
+class FamilyCreateRequest(BaseModel):
+    """Create a new family owned by the caller."""
+
+    name: str = ""
+    display_name: str = ""
+
+
+class FamilyCreateResponse(BaseModel):
+    family_id: str
+    invite_code: str
+
+
+class FamilyJoinRequest(BaseModel):
+    """Join an existing family using the 6-char invite code."""
+
+    code: str = Field(..., min_length=1)
+    display_name: str = ""
+
+
+class FamilyJoinResponse(BaseModel):
+    family_id: str
+
+
+class FamilyRotateCodeRequest(BaseModel):
+    """Owner-only: generate a fresh invite code (invalidates the old one)."""
+
+    family_id: str = Field(..., min_length=1)
+
+
+class FamilyRotateCodeResponse(BaseModel):
+    invite_code: str

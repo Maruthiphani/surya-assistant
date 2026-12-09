@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../models/family.dart';
+import 'ai_service.dart';
 
 /// A user-facing problem creating/joining/leaving a family (bad code, wrong
 /// role, etc.). The message is safe to show in a snackbar.
@@ -15,9 +16,12 @@ class FamilyException implements Exception {
 /// (CLAUDE.md §10). Also maintains the `users/{uid}.familyId` pointer so the
 /// app can find the caller's family.
 ///
-/// Phase 7a is the sharing *foundation* — membership only. The shared inventory
-/// (Phase 7b) is added under this family later. This repository never touches
-/// reminders or any existing single-user data.
+/// Phase 7a — Option A (server-authoritative):
+///   * createFamily, joinByCode, rotateCode go through the backend (Admin SDK),
+///     so Firestore rules deny all client-side writes to `memberUids`,
+///     `ownerUid`, and `inviteCode`.
+///   * leaveFamily, disbandFamily, clearStalePointer stay on the client under
+///     the narrow rules that still allow them.
 abstract class FamilyRepository {
   /// Live family document; emits null if it doesn't exist (e.g. disbanded).
   Stream<Family?> watchFamily(String familyId);
@@ -40,6 +44,13 @@ abstract class FamilyRepository {
     required String displayName,
   });
 
+  /// Owner-only: generate a new invite code (invalidates the old one). Returns
+  /// the new code.
+  Future<String> rotateInviteCode({
+    required String uid,
+    required String familyId,
+  });
+
   /// Remove [uid] from the family (members only — the owner must disband).
   Future<void> leaveFamily({required String uid, required String familyId});
 
@@ -52,15 +63,17 @@ abstract class FamilyRepository {
 }
 
 class FirestoreFamilyRepository implements FamilyRepository {
-  FirestoreFamilyRepository({FirebaseFirestore? firestore})
-      : _db = firestore ?? FirebaseFirestore.instance;
+  FirestoreFamilyRepository({
+    required AiService aiService,
+    FirebaseFirestore? firestore,
+  })  : _aiService = aiService,
+        _db = firestore ?? FirebaseFirestore.instance;
 
+  final AiService _aiService;
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _families =>
       _db.collection('families');
-  CollectionReference<Map<String, dynamic>> get _codes =>
-      _db.collection('familyCodes');
   DocumentReference<Map<String, dynamic>> _user(String uid) =>
       _db.collection('users').doc(uid);
 
@@ -79,30 +92,27 @@ class FirestoreFamilyRepository implements FamilyRepository {
   }) async {
     final cleanName = name.trim().isEmpty ? Family.defaultName : name.trim();
     final cleanDisplay = _cleanDisplayName(displayName);
-    final code = await _reserveUniqueCode();
-    final familyRef = _families.doc();
-
-    final batch = _db.batch();
-    batch.set(familyRef, {
-      'name': cleanName,
-      'ownerUid': uid,
-      'memberUids': [uid],
-      'inviteCode': code,
-      'memberNames': {uid: cleanDisplay},
-      'createdAt': FieldValue.serverTimestamp(),
-    });
-    batch.set(_codes.doc(code), {'familyId': familyRef.id});
-    batch.set(_user(uid), {'familyId': familyRef.id}, SetOptions(merge: true));
-    await batch.commit();
-
-    return Family(
-      id: familyRef.id,
-      name: cleanName,
-      ownerUid: uid,
-      memberUids: [uid],
-      inviteCode: code,
-      memberNames: {uid: cleanDisplay},
-    );
+    try {
+      final result = await _aiService.familyCreate(
+        name: cleanName,
+        displayName: cleanDisplay,
+      );
+      if (result.familyId.isEmpty || result.inviteCode.isEmpty) {
+        throw const FamilyException(
+          'Could not create the family. Please try again.',
+        );
+      }
+      return Family(
+        id: result.familyId,
+        name: cleanName,
+        ownerUid: uid,
+        memberUids: [uid],
+        inviteCode: result.inviteCode,
+        memberNames: {uid: cleanDisplay},
+      );
+    } on AiServiceException catch (e) {
+      throw FamilyException(e.message);
+    }
   }
 
   @override
@@ -115,38 +125,36 @@ class FirestoreFamilyRepository implements FamilyRepository {
     if (norm.length != inviteCodeLength) {
       throw const FamilyException("That code doesn't look right.");
     }
-
-    final codeSnap = await _codes.doc(norm).get();
-    if (!codeSnap.exists) {
-      throw const FamilyException('No family found for that code.');
-    }
-    final familyId = codeSnap.data()?['familyId'] as String?;
-    if (familyId == null || familyId.isEmpty) {
-      throw const FamilyException('No family found for that code.');
-    }
-
-    // Don't pre-read the family: the caller isn't a member yet, so the
-    // membership read rule would deny it. Instead rely on the rule-guarded
-    // update (which may only add the caller to memberUids). arrayUnion is
-    // idempotent, so re-joining is harmless. `update` on a missing doc fails
-    // with not-found → the family was disbanded.
     try {
-      final batch = _db.batch();
-      batch.update(_families.doc(familyId), {
-        'memberUids': FieldValue.arrayUnion([uid]),
-        // Dotted field path writes only this member's entry, leaving the rest
-        // of the map untouched (so the join can't clobber other names).
-        'memberNames.$uid': _cleanDisplayName(displayName),
-      });
-      batch.set(_user(uid), {'familyId': familyId}, SetOptions(merge: true));
-      await batch.commit();
-    } on FirebaseException catch (e) {
-      if (e.code == 'not-found') {
-        throw const FamilyException('That family no longer exists.');
+      final familyId = await _aiService.familyJoin(
+        code: norm,
+        displayName: _cleanDisplayName(displayName),
+      );
+      if (familyId.isEmpty) {
+        throw const FamilyException('No family found for that code.');
       }
-      rethrow;
+      return familyId;
+    } on AiServiceException catch (e) {
+      throw FamilyException(e.message);
     }
-    return familyId;
+  }
+
+  @override
+  Future<String> rotateInviteCode({
+    required String uid,
+    required String familyId,
+  }) async {
+    try {
+      final newCode = await _aiService.familyRotateCode(familyId: familyId);
+      if (newCode.isEmpty) {
+        throw const FamilyException(
+          'Could not rotate the code. Please try again.',
+        );
+      }
+      return newCode;
+    } on AiServiceException catch (e) {
+      throw FamilyException(e.message);
+    }
   }
 
   @override
@@ -167,9 +175,12 @@ class FirestoreFamilyRepository implements FamilyRepository {
       );
     }
 
+    // The tightened security rule's `isSelfLeave()` requires that the caller
+    // also clear their own `memberNames.{uid}` entry (no stale display name).
     final batch = _db.batch();
     batch.update(_families.doc(familyId), {
       'memberUids': FieldValue.arrayRemove([uid]),
+      'memberNames.$uid': FieldValue.delete(),
     });
     batch.set(_user(uid), {'familyId': FieldValue.delete()},
         SetOptions(merge: true));
@@ -194,9 +205,9 @@ class FirestoreFamilyRepository implements FamilyRepository {
     batch.set(_user(uid), {'familyId': FieldValue.delete()},
         SetOptions(merge: true));
     await batch.commit();
-    // The invite-code doc and other members' pointers are left to self-heal
-    // (joining a disbanded code fails cleanly; members clear via
-    // clearStalePointer). Client rules forbid writing other users' docs.
+    // Other members' pointers self-heal via clearStalePointer on next read.
+    // The `familyCodes` doc is owned by the backend and is left to it to
+    // clean up (joining a stale code fails cleanly server-side, per tests).
   }
 
   @override
@@ -210,19 +221,5 @@ class FirestoreFamilyRepository implements FamilyRepository {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return 'Member';
     return trimmed.length > 40 ? trimmed.substring(0, 40) : trimmed;
-  }
-
-  /// Generate an invite code that isn't already taken. A few attempts is plenty
-  /// given the code space (32^6 ≈ 1e9).
-  Future<String> _reserveUniqueCode() async {
-    for (var attempt = 0; attempt < 5; attempt++) {
-      final code = generateInviteCode();
-      final existing = await _codes.doc(code).get();
-      if (!existing.exists) return code;
-    }
-    // Astronomically unlikely; surface rather than loop forever.
-    throw const FamilyException(
-      'Could not generate an invite code. Please try again.',
-    );
   }
 }

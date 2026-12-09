@@ -9,6 +9,7 @@ categories, biased to the user's location) rather than type-based Nearby Search.
 from __future__ import annotations
 
 import abc
+import math
 
 import httpx
 
@@ -16,6 +17,23 @@ from .schemas import Candidate
 
 _SEARCH_TEXT_URL = "https://places.googleapis.com/v1/places:searchText"
 _FIELD_MASK = "places.displayName,places.formattedAddress,places.location"
+
+
+def _distance_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Haversine great-circle distance."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6_371_000 * math.asin(math.sqrt(a))
+
+
+def within_radius(
+    places: list[Candidate], lat: float, lng: float, radius_meters: float
+) -> list[Candidate]:
+    return [
+        p for p in places
+        if _distance_meters(lat, lng, p.lat, p.lng) <= radius_meters
+    ]
 
 
 class PlacesClient(abc.ABC):
@@ -55,7 +73,8 @@ class GooglePlacesClient(PlacesClient):
                 "center": {"latitude": lat, "longitude": lng},
                 "radius": float(radius_meters or 20000),
             }
-            # Restriction when discovering nearby; bias when resolving a specific place.
+            # Text Search can't restrict to a circle, so bias here; find_nearby
+            # enforces the radius on the results.
             body["locationBias"] = {"circle": circle}
             if rank_by_distance:
                 body["rankPreference"] = "DISTANCE"
@@ -94,7 +113,8 @@ class GooglePlacesClient(PlacesClient):
     def find_nearby(
         self, query: str, lat: float, lng: float, radius_meters: int, limit: int
     ) -> list[Candidate]:
-        return self._search(
+        found = self._search(
             query, lat, lng, radius_meters=radius_meters, limit=limit,
             rank_by_distance=True,
         )
+        return within_radius(found, lat, lng, radius_meters)

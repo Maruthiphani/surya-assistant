@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from .auth import verify_token
 from .config import Settings, get_settings
 from .deps import get_parse_graph, get_places
+from .family import router as family_router
 from .graph import InvalidLlmOutput, run_parse
 from .places import PlacesClient
 from .schemas import (
@@ -32,6 +33,10 @@ app = FastAPI(
     version="0.3.0",
     summary="Backend for the Surya voice/location reminder app.",
 )
+
+# Phase 7a Option A: all family membership mutations (create / join / rotate
+# the invite code) are server-authoritative — see app/family.py.
+app.include_router(family_router)
 
 
 class HealthResponse(BaseModel):

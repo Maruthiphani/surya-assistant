@@ -1,94 +1,134 @@
 rules_version = '2';
 
 // Surya security rules.
-// A signed-in user may only read/write their own profile and their own
-// reminders. Everything else is denied by default. This replaces the temporary
-// "test mode" rules used during Firebase setup (CLAUDE.md §5).
+//
+// Personal data (users/{uid}/**) is private to the owner.
+//
+// Family data (families/{familyId}/**) is membership-gated. All *creation* and
+// *membership changes* (create family, join by code, rotate invite code) go
+// through the backend, which uses the Admin SDK and bypasses these rules — so
+// the client-facing surface here only has to allow the safe, scoped mutations
+// a member can perform directly (leave, rename, edit own display name) and the
+// owner-only lifecycle action (disband).
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
     // users/{uid}
     match /users/{userId} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
 
-      // users/{uid}/reminders/{reminderId}
       match /reminders/{reminderId} {
-        allow read, write: if request.auth != null
-                           && request.auth.uid == userId;
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
       }
 
-      // users/{uid}/items/{itemId} — the user's PERSONAL inventory (Phase 7b).
-      // Private to the owner, mirroring the shared family inventory below.
+      // users/{uid}/items/{itemId} — PERSONAL inventory (Phase 7b).
       match /items/{itemId} {
-        allow read, write: if request.auth != null
-                           && request.auth.uid == userId;
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
       }
 
-      // users/{uid}/ideas/{ideaId} — the user's private "My Ideas" (Phase 10).
+      // users/{uid}/ideas/{ideaId} — private "My Ideas" (Phase 10).
       match /ideas/{ideaId} {
-        allow read, write: if request.auth != null
-                           && request.auth.uid == userId;
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
       }
     }
 
     // families/{familyId} — shared family group (CLAUDE.md §10, Phase 7a).
-    // Membership (the `memberUids` array) is the access gate. Everything a
-    // family shares (inventory in Phase 7b) will live under this document.
     match /families/{familyId} {
-      // Members can read the family. A missing doc (resource == null) is also
-      // readable by any signed-in user so a member whose family was disbanded
-      // gets a clean "doesn't exist" (null) instead of a permission error —
-      // this drives the stale-pointer recovery view.
-      allow read: if request.auth != null
-                  && (resource == null
-                      || request.auth.uid in resource.data.memberUids);
 
-      // The creator must be the sole initial member and the owner.
-      allow create: if request.auth != null
-                    && request.resource.data.ownerUid == request.auth.uid
-                    && request.resource.data.memberUids == [request.auth.uid];
+      function isMember() {
+        return request.auth.uid in resource.data.memberUids;
+      }
 
-      // Updates are allowed for existing members (rename, leave), OR for a new
-      // member joining — who may only add THEMSELVES to memberUids and must
-      // leave the name/owner untouched.
-      allow update: if request.auth != null && (
-        request.auth.uid in resource.data.memberUids
-        || (
-          request.resource.data.ownerUid == resource.data.ownerUid
-          && request.resource.data.name == resource.data.name
-          && request.resource.data.memberUids.hasAll(resource.data.memberUids)
-          && request.resource.data.memberUids
-               .hasOnly(resource.data.memberUids.concat([request.auth.uid]))
-        )
+      function isOwner() {
+        return request.auth.uid == resource.data.ownerUid;
+      }
+
+      function affectedKeys() {
+        return request.resource.data.diff(resource.data).affectedKeys();
+      }
+
+      function memberNamesDiff() {
+        return request.resource.data.memberNames
+                 .diff(resource.data.memberNames)
+                 .affectedKeys();
+      }
+
+      // Self-leave: a member removes themselves from memberUids and clears
+      // their own memberNames entry. Exactly one uid removed; no additions
+      // anywhere else.
+      function isSelfLeave() {
+        return affectedKeys().hasOnly(['memberUids', 'memberNames'])
+          && !(request.auth.uid in request.resource.data.memberUids)
+          && request.resource.data.memberUids.size()
+               == resource.data.memberUids.size() - 1
+          && resource.data.memberUids.hasAll(request.resource.data.memberUids)
+          && memberNamesDiff().hasOnly([request.auth.uid])
+          && !(request.auth.uid in request.resource.data.memberNames);
+      }
+
+      // Rename the family (any member). Only the `name` field may change.
+      function isRename() {
+        return affectedKeys().hasOnly(['name'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 80;
+      }
+
+      // Edit your own display name in the shared memberNames map. Only the
+      // caller's own entry may be added or changed; no other member's entry
+      // is touched.
+      function isSelfDisplayNameEdit() {
+        return affectedKeys().hasOnly(['memberNames'])
+          && memberNamesDiff().hasOnly([request.auth.uid])
+          && request.auth.uid in request.resource.data.memberNames
+          && request.resource.data.memberNames[request.auth.uid] is string
+          && request.resource.data.memberNames[request.auth.uid].size() > 0
+          && request.resource.data.memberNames[request.auth.uid].size() <= 40;
+      }
+
+      allow get: if isSignedIn() && (resource == null || isMember());
+      allow list: if false;
+
+      // All family creation goes through the backend (Admin SDK). The client
+      // SDK cannot create a family directly.
+      allow create: if false;
+
+      // Members may only make safe, scoped edits. Membership changes (adding
+      // a member, rotating the invite code, changing ownerUid, kicking a
+      // member) all go through the backend.
+      allow update: if isSignedIn() && isMember() && (
+           isSelfLeave()
+        || isRename()
+        || isSelfDisplayNameEdit()
       );
 
-      // Only the owner can disband (delete) the family.
-      allow delete: if request.auth != null
-                    && request.auth.uid == resource.data.ownerUid;
+      // Owner-only lifecycle: disband the family.
+      allow delete: if isSignedIn() && isOwner();
 
-      // families/{familyId}/items/{itemId} — the SHARED inventory (Phase 7b).
-      // Any member may read/write (add/edit/move/delete); non-members denied.
-      // Membership is read from the parent family doc — the single source of
-      // truth (CLAUDE.md §10), never a client-supplied value.
+      // families/{familyId}/items/{itemId} — SHARED inventory (Phase 7b).
+      // Any member may read/write. Membership is read from the parent family
+      // doc — the single source of truth (CLAUDE.md §10).
       match /items/{itemId} {
-        allow read, write: if request.auth != null
+        allow read, write: if isSignedIn()
           && request.auth.uid in
              get(/databases/$(database)/documents/families/$(familyId))
                .data.memberUids;
       }
     }
 
-    // familyCodes/{code} — invite-code → familyId lookup so a non-member can
-    // resolve a code to join. Codes are random and reveal only a familyId.
+    // familyCodes/{code} — invite-code → familyId lookup. Only the backend
+    // (Admin SDK) writes these; any signed-in user may read a specific code
+    // (needed only transitionally; the join flow now goes through the backend
+    // and no longer reads this from the client). Listing is denied so the
+    // code space cannot be enumerated.
     match /familyCodes/{code} {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null
-                    && request.resource.data.keys().hasOnly(['familyId'])
-                    && request.resource.data.familyId is string;
-      // Immutable once created; stale codes for disbanded families are harmless
-      // (joining re-checks the family exists).
-      allow update, delete: if false;
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update, delete: if false;
     }
   }
 }

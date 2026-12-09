@@ -10,6 +10,7 @@ from __future__ import annotations
 from fastapi import Depends, HTTPException, status
 
 from .config import Settings, get_settings
+from .family_store import FamilyStore, FirestoreFamilyStore
 from .gemini import AiExtractor, GeminiExtractor
 from .graph import build_parse_graph
 from .places import Candidate, GooglePlacesClient, PlacesClient
@@ -45,3 +46,20 @@ def get_parse_graph(
     places: PlacesClient = Depends(get_places),
 ):
     return build_parse_graph(extractor, places)
+
+
+def get_family_store(
+    settings: Settings = Depends(get_settings),
+) -> FamilyStore:
+    """Firebase-Admin-backed family store (CLAUDE.md §10, Phase 7a).
+
+    All family membership mutations go through this store with Admin SDK
+    credentials, bypassing the tightened Firestore rules. Tests override this
+    dependency with an in-memory fake (see `tests/conftest.py`).
+    """
+    from firebase_admin import firestore as admin_firestore
+
+    from .auth import _ensure_firebase
+
+    _ensure_firebase(settings.firebase_project_id)
+    return FirestoreFamilyStore(admin_firestore.client())

@@ -1,0 +1,16 @@
+{
+  "name": "surya-firestore-tests",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Firebase Firestore security-rule tests for the Surya family + inventory data model (CLAUDE.md §10, Phase 7a Option A).",
+  "scripts": {
+    "test": "jest --runInBand",
+    "test:emulator": "firebase emulators:exec --config ../firebase.json --only firestore --project surya-rules-test \"npm test\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^3.0.4",
+    "firebase": "^10.14.0",
+    "firebase-tools": "~14.17.0",
+    "jest": "^29.7.0"
+  }
+}

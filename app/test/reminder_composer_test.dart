@@ -29,6 +29,24 @@ class FakeAiService implements AiService {
   @override
   Future<String> confirm(String task, String locationName, String assistantName) async =>
       'ok';
+
+  @override
+  Future<FamilyCreateResult> familyCreate({
+    required String name,
+    required String displayName,
+  }) async =>
+      throw UnimplementedError();
+
+  @override
+  Future<String> familyJoin({
+    required String code,
+    required String displayName,
+  }) async =>
+      throw UnimplementedError();
+
+  @override
+  Future<String> familyRotateCode({required String familyId}) async =>
+      throw UnimplementedError();
 }
 
 void main() {
